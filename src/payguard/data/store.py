@@ -123,18 +123,27 @@ class TransactionStore:
         one_hour_ago = tx.timestamp_epoch - 3600
         one_day_ago = tx.timestamp_epoch - 86400
 
+        # Strictly filter timestamp_epoch < tx.timestamp_epoch to prevent future data leakage.
         user_stats = self.conn.execute(
             """
             SELECT
                 COUNT(*) AS user_total_tx,
                 COALESCE(AVG(amount), 0.0) AS user_avg_amount,
-                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch <= ? THEN 1 ELSE 0 END) AS user_1h_count,
-                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch <= ? THEN 1 ELSE 0 END) AS user_24h_count,
+                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch < ? THEN 1 ELSE 0 END) AS user_1h_count,
+                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch < ? THEN 1 ELSE 0 END) AS user_24h_count,
                 SUM(CASE WHEN timestamp_epoch < ? AND is_fraud = 1 THEN 1 ELSE 0 END) AS user_prior_fraud
             FROM transactions
-            WHERE user_id = ?
+            WHERE user_id = ? AND timestamp_epoch < ?
             """,
-            (one_hour_ago, tx.timestamp_epoch, one_day_ago, tx.timestamp_epoch, tx.timestamp_epoch, tx.user_id),
+            (
+                one_hour_ago,
+                tx.timestamp_epoch,
+                one_day_ago,
+                tx.timestamp_epoch,
+                tx.timestamp_epoch,
+                tx.user_id,
+                tx.timestamp_epoch,
+            ),
         ).fetchone()
 
         device_stats = self.conn.execute(
@@ -142,11 +151,11 @@ class TransactionStore:
             SELECT
                 COUNT(DISTINCT user_id) AS device_distinct_users,
                 COUNT(DISTINCT card_id) AS device_distinct_cards,
-                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch <= ? THEN 1 ELSE 0 END) AS device_1h_count
+                SUM(CASE WHEN timestamp_epoch >= ? AND timestamp_epoch < ? THEN 1 ELSE 0 END) AS device_1h_count
             FROM transactions
-            WHERE device_id = ?
+            WHERE device_id = ? AND timestamp_epoch < ?
             """,
-            (one_hour_ago, tx.timestamp_epoch, tx.device_id),
+            (one_hour_ago, tx.timestamp_epoch, tx.device_id, tx.timestamp_epoch),
         ).fetchone()
 
         merchant_stats = self.conn.execute(
@@ -156,9 +165,9 @@ class TransactionStore:
                 COALESCE(AVG(amount), 0.0) AS merchant_avg_amount,
                 SUM(CASE WHEN dispute_text != '' THEN 1 ELSE 0 END) AS merchant_dispute_count
             FROM transactions
-            WHERE merchant_id = ?
+            WHERE merchant_id = ? AND timestamp_epoch < ?
             """,
-            (tx.merchant_id,),
+            (tx.merchant_id, tx.timestamp_epoch),
         ).fetchone()
 
         user_avg = float(user_stats["user_avg_amount"] or 1.0)

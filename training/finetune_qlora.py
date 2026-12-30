@@ -14,10 +14,12 @@ from payguard.graph.graph_rag import GraphRAGRetriever
 
 def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
     records, policies = generate_synthetic_dataset(n_transactions=n_transactions, seed=42)
+    records.sort(key=lambda r: r.timestamp_epoch)
+
     store = TransactionStore(":memory:")
     store.load_transactions(records)
     store.load_policies(policies)
-    graph = EntityGraph.from_transactions(records)
+    graph = EntityGraph()
     retriever = GraphRAGRetriever(policies)
     orchestrator = RiskInvestigationOrchestrator(ToolRegistry(store, graph, retriever))
 
@@ -25,7 +27,7 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
     count = 0
     with output_path.open("w", encoding="utf-8") as fh:
         for tx in records:
-            decision = orchestrator.investigate(tx, mode="graph_rag")
+            decision = orchestrator.investigate(tx, mode="graph_enhanced_bm25")
             ev = decision.evidence
             prompt_payload = {
                 "tx_id": tx.tx_id,
@@ -33,9 +35,10 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
                 "graph_signals": ev.graph_signals if ev else {},
                 "retrieved_policies": ev.retrieved_policies if ev else [],
             }
+            # Ground supervision targets in ground-truth labels rather than heuristic scores.
             target = {
-                "risk_score": decision.risk_score,
-                "category": decision.category.value,
+                "risk_score": 0.92 if tx.is_fraud else 0.08,
+                "category": tx.fraud_pattern.value,
                 "rationale": decision.rationale,
                 "cited_evidence": decision.cited_evidence,
             }
@@ -47,6 +50,7 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
                 ]
             }
             fh.write(json.dumps(sample) + "\n")
+            graph.add_transaction(tx, reveal_label=True)
             count += 1
     store.close()
     return count

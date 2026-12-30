@@ -1,8 +1,13 @@
 import json
 import time
+import urllib.error
 from typing import Literal
 
-from payguard.agents.llm_client import LLMClient, LocalCalibratedReasoner
+from payguard.agents.llm_client import (
+    LLMClient,
+    OpenAICompatibleClient,
+    RuleBasedBaselineReasoner,
+)
 from payguard.agents.tools import ToolRegistry
 from payguard.config import Settings
 from payguard.safety.guardrails import inspect_and_sanitize
@@ -15,7 +20,7 @@ from payguard.schemas import (
     Verdict,
 )
 
-RetrievalMode = Literal["baseline", "vector_rag", "graph_rag"]
+RetrievalMode = Literal["baseline", "bm25_rag", "graph_enhanced_bm25"]
 
 DECISION_SYSTEM_PROMPT = (
     "You are a payment risk investigator. Analyze the provided SQL features, "
@@ -25,7 +30,7 @@ DECISION_SYSTEM_PROMPT = (
 
 
 class RiskInvestigationOrchestrator:
-    """Multi-agent pipeline: Triage -> SQL/Graph Investigator -> Policy RAG -> Decision."""
+    """Modular multi-stage investigation pipeline: Triage -> SQL/Graph Evidence -> Policy Retrieval -> Decision."""
 
     def __init__(
         self,
@@ -35,7 +40,17 @@ class RiskInvestigationOrchestrator:
     ) -> None:
         self.tools = tools
         self.settings = settings or Settings()
-        self.llm: LLMClient = llm or LocalCalibratedReasoner()
+        if llm is not None:
+            self.llm: LLMClient = llm
+        elif self.settings.llm_base_url:
+            self.llm = OpenAICompatibleClient(
+                model=self.settings.llm_model,
+                base_url=self.settings.llm_base_url,
+                api_key_env=self.settings.llm_api_key_env,
+            )
+        else:
+            self.llm = RuleBasedBaselineReasoner()
+        self._fallback_reasoner = RuleBasedBaselineReasoner()
 
     def triage(self, tx: TransactionRecord) -> TriageResult:
         if tx.amount < 15.0:
@@ -61,7 +76,7 @@ class RiskInvestigationOrchestrator:
     def investigate(
         self,
         tx: TransactionRecord,
-        mode: RetrievalMode = "graph_rag",
+        mode: RetrievalMode = "graph_enhanced_bm25",
     ) -> RiskDecision:
         t0 = time.perf_counter()
         triage_res = self.triage(tx)
@@ -77,15 +92,15 @@ class RiskInvestigationOrchestrator:
         evidence.sql_features = sql_features
         evidence.tool_calls_succeeded += 1
 
-        if mode == "graph_rag" and triage_res.requires_graph_lookup:
+        if mode == "graph_enhanced_bm25" and triage_res.requires_graph_lookup:
             evidence.tool_calls_attempted += 1
             evidence.graph_signals = self.tools.query_graph_signals(tx)
             evidence.tool_calls_succeeded += 1
 
-        if mode in ("vector_rag", "graph_rag"):
+        if mode in ("bm25_rag", "graph_enhanced_bm25"):
             evidence.tool_calls_attempted += 1
             query = f"{triage_res.suspected_category.value} {tx.merchant_category} {sanitized.text}"
-            graph_ctx = evidence.graph_signals if mode == "graph_rag" else None
+            graph_ctx = evidence.graph_signals if mode == "graph_enhanced_bm25" else None
             evidence.retrieved_policies = self.tools.retrieve_policies(query, graph_signals=graph_ctx)
             evidence.tool_calls_succeeded += 1
 
@@ -101,9 +116,11 @@ class RiskInvestigationOrchestrator:
             "retrieved_policies": evidence.retrieved_policies,
         }
 
-        llm_resp = self.llm.complete(DECISION_SYSTEM_PROMPT, json.dumps(payload))
-        parsed = json.loads(llm_resp.content)
-        risk_score = float(parsed.get("risk_score", 0.5))
+        payload_json = json.dumps(payload)
+        parsed, cost_usd, fallback_used = self._call_reasoner_with_fallback(payload_json)
+        evidence.llm_fallback_used = fallback_used
+
+        risk_score = max(0.0, min(1.0, float(parsed.get("risk_score", 0.5))))
         verdict = self._score_to_verdict(risk_score)
 
         raw_cat = parsed.get("category", triage_res.suspected_category.value)
@@ -122,9 +139,31 @@ class RiskInvestigationOrchestrator:
             rationale=str(parsed.get("rationale", "")),
             cited_evidence=list(parsed.get("cited_evidence", [])),
             latency_ms=elapsed_ms,
-            estimated_cost_usd=llm_resp.estimated_cost_usd,
+            estimated_cost_usd=cost_usd,
             evidence=evidence,
         )
+
+    def _call_reasoner_with_fallback(self, payload_json: str) -> tuple[dict, float, bool]:
+        try:
+            llm_resp = self.llm.complete(DECISION_SYSTEM_PROMPT, payload_json)
+            parsed = json.loads(llm_resp.content)
+            if not isinstance(parsed, dict) or "risk_score" not in parsed:
+                raise ValueError("LLM response missing required 'risk_score' field")
+            float(parsed["risk_score"])
+            return parsed, llm_resp.estimated_cost_usd, False
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            json.JSONDecodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            fb_resp = self._fallback_reasoner.complete(DECISION_SYSTEM_PROMPT, payload_json)
+            fb_parsed = json.loads(fb_resp.content)
+            fb_parsed["rationale"] = f"Fallback baseline used ({type(exc).__name__}): {fb_parsed.get('rationale', '')}"
+            return fb_parsed, 0.0, True
 
     def _score_to_verdict(self, score: float) -> Verdict:
         if score >= self.settings.high_risk_threshold:

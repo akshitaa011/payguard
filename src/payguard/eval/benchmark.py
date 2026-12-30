@@ -19,28 +19,37 @@ def run_ablation_benchmark(
 ) -> dict[str, Any]:
     cfg = settings or Settings()
     records, policies = generate_synthetic_dataset(n_transactions=n_transactions, seed=cfg.seed)
+    records.sort(key=lambda r: r.timestamp_epoch)
 
     store = TransactionStore(":memory:")
     store.load_transactions(records)
     store.load_policies(policies)
 
-    graph = EntityGraph.from_transactions(records)
     retriever = GraphRAGRetriever(policies)
-    tools = ToolRegistry(
-        store=store,
-        graph=graph,
-        retriever=retriever,
-        max_hops=cfg.max_graph_hops,
-        top_k_policies=cfg.top_k_policies,
-    )
-    orchestrator = RiskInvestigationOrchestrator(tools=tools, settings=cfg)
+    split_idx = int(len(records) * 0.5)
+    history_slice = records[:split_idx]
+    eval_slice = records[split_idx:]
 
-    eval_slice = records[int(len(records) * 0.5) :]
-    modes: tuple[RetrievalMode, ...] = ("baseline", "vector_rag", "graph_rag")
+    modes: tuple[RetrievalMode, ...] = ("baseline", "bm25_rag", "graph_enhanced_bm25")
     results: dict[str, Any] = {}
 
     for mode in modes:
-        decisions = [orchestrator.investigate(tx, mode=mode) for tx in eval_slice]
+        # Build graph strictly from historical transactions; update incrementally without future labels.
+        graph = EntityGraph.from_transactions(history_slice, reveal_labels=True)
+        tools = ToolRegistry(
+            store=store,
+            graph=graph,
+            retriever=retriever,
+            max_hops=cfg.max_graph_hops,
+            top_k_policies=cfg.top_k_policies,
+        )
+        orchestrator = RiskInvestigationOrchestrator(tools=tools, settings=cfg)
+
+        decisions = []
+        for tx in eval_slice:
+            decisions.append(orchestrator.investigate(tx, mode=mode))
+            graph.add_transaction(tx, reveal_label=False)
+
         results[mode] = evaluate_predictions(
             records=eval_slice,
             decisions=decisions,

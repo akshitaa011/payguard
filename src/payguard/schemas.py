@@ -56,6 +56,7 @@ class EvidenceBundle(BaseModel):
     tool_calls_attempted: int = 0
     injection_detected: bool = False
     pii_redacted_count: int = 0
+    llm_fallback_used: bool = False
 
 
 class RiskDecision(BaseModel):

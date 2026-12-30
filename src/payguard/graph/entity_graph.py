@@ -14,13 +14,13 @@ class EntityGraph:
         self.entity_fraud_counts: dict[str, int] = defaultdict(int)
 
     @classmethod
-    def from_transactions(cls, records: list[TransactionRecord]) -> "EntityGraph":
+    def from_transactions(cls, records: list[TransactionRecord], reveal_labels: bool = True) -> "EntityGraph":
         graph = cls()
         for tx in records:
-            graph.add_transaction(tx)
+            graph.add_transaction(tx, reveal_label=reveal_labels)
         return graph
 
-    def add_transaction(self, tx: TransactionRecord) -> None:
+    def add_transaction(self, tx: TransactionRecord, reveal_label: bool = True) -> None:
         entities = [
             (f"user:{tx.user_id}", "user"),
             (f"card:{tx.card_id}", "card"),
@@ -31,7 +31,7 @@ class EntityGraph:
         for node_id, ntype in entities:
             self.node_types[node_id] = ntype
             self.entity_tx_counts[node_id] += 1
-            if tx.is_fraud:
+            if reveal_label and tx.is_fraud:
                 self.entity_fraud_counts[node_id] += 1
 
         user_node = entities[0][0]
@@ -86,14 +86,11 @@ class EntityGraph:
         linked_cards = [n for n in combined_nodes if self.node_types.get(n) == "card"]
         linked_devices = [n for n in combined_nodes if self.node_types.get(n) == "device"]
 
-        # Subtract current transaction's label to avoid target leakage during evaluation.
         prior_fraud_hits = 0
         prior_total_hits = 0
         for node in (device_node, ip_node, merchant_node):
-            total = max(self.entity_tx_counts.get(node, 0) - 1, 0)
-            fraud = max(self.entity_fraud_counts.get(node, 0) - tx.is_fraud, 0)
-            prior_total_hits += total
-            prior_fraud_hits += fraud
+            prior_total_hits += self.entity_tx_counts.get(node, 0)
+            prior_fraud_hits += self.entity_fraud_counts.get(node, 0)
 
         neighbor_fraud_rate = round(prior_fraud_hits / max(prior_total_hits, 1), 4)
         device_degree = len(self.adj.get(device_node, set()))

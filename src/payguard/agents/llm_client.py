@@ -75,8 +75,8 @@ class OpenAICompatibleClient:
         )
 
 
-class LocalCalibratedReasoner:
-    """Deterministic offline reasoner for reproducible ablations without external API calls."""
+class RuleBasedBaselineReasoner:
+    """Deterministic rule-based baseline for reproducible offline ablations without an LLM."""
 
     def complete(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         data = json.loads(user_prompt)
