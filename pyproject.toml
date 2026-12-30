@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "payguard-graphrag"
+name = "payguard"
 version = "0.1.0"
 description = "Multi-agent GraphRAG and risk evaluation framework for payment fraud and seller risk."
 readme = "README.md"

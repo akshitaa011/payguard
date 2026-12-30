@@ -1,4 +1,4 @@
-# PayGuard GraphRAG
+# PayGuard
 
 Multi-agent payment fraud and seller-risk investigation engine combining SQL velocity features, heterogeneous entity-graph signals, GraphRAG policy retrieval, and an automated safety/evaluation harness.
 
