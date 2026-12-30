@@ -61,15 +61,41 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
     return count
 
 
+def split_train_val(dataset: Any, train_ratio: float = 0.85) -> tuple[Any, Any]:
+    n = len(dataset)
+    if n < 2:
+        raise ValueError(f"Dataset must contain at least 2 records for a disjoint train/val split, got {n}.")
+    split_idx = min(n - 1, max(1, int(n * train_ratio)))
+    return dataset.select(range(split_idx)), dataset.select(range(split_idx, n))
+
+
+def build_prompt_masked_sample(
+    messages: list[dict[str, str]],
+    tokenizer: Any,
+    max_length: int = 1024,
+) -> dict[str, list[int]]:
+    prompt_text = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=False, add_generation_prompt=True
+    )
+    full_text = tokenizer.apply_chat_template(messages, tokenize=False)
+    prompt_ids = tokenizer(prompt_text, truncation=True, max_length=max_length)["input_ids"]
+    full = tokenizer(full_text, truncation=True, max_length=max_length)
+    mask_len = min(len(prompt_ids), len(full["input_ids"]))
+    labels = [-100] * mask_len + full["input_ids"][mask_len:]
+    return {
+        "input_ids": full["input_ids"],
+        "attention_mask": full["attention_mask"],
+        "labels": labels,
+    }
+
+
 class _AssistantOnlyCollator:
-    """Pads variable-length sequences and preserves -100 prompt-masking in labels."""
+    """Pads variable-length sequences and masks padding tokens with -100."""
 
     def __init__(self, pad_token_id: int) -> None:
         self.pad_token_id = pad_token_id
 
-    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        import torch
-
+    def pad_batch(self, features: list[dict[str, list[int]]]) -> dict[str, list[list[int]]]:
         max_len = max(len(f["input_ids"]) for f in features)
         input_ids, attention_mask, labels = [], [], []
         for f in features:
@@ -78,13 +104,24 @@ class _AssistantOnlyCollator:
             attention_mask.append(f["attention_mask"] + [0] * pad_len)
             labels.append(f["labels"] + [-100] * pad_len)
         return {
-            "input_ids": torch.tensor(input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
-            "labels": torch.tensor(labels, dtype=torch.long),
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        padded = self.pad_batch(features)
+        return {
+            "input_ids": torch.tensor(padded["input_ids"], dtype=torch.long),
+            "attention_mask": torch.tensor(padded["attention_mask"], dtype=torch.long),
+            "labels": torch.tensor(padded["labels"], dtype=torch.long),
         }
 
 
 def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: int = 2) -> dict[str, float]:
+    """Fine-tune with QLoRA and report causal-LM validation loss (not downstream fraud metrics)."""
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -124,27 +161,16 @@ def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: i
     model = get_peft_model(model, lora_cfg)
 
     ds = load_dataset("json", data_files=str(dataset_path), split="train")
-    split_idx = max(1, int(len(ds) * 0.85))
-    train_ds = ds.select(range(split_idx))
-    val_ds = ds.select(range(split_idx, len(ds))) if split_idx < len(ds) else ds.select(range(1))
+    train_ds, val_ds = split_train_val(ds, train_ratio=0.85)
 
-    def tokenize_with_prompt_mask(row: dict[str, Any]) -> dict[str, Any]:
-        prompt_text = tokenizer.apply_chat_template(
-            row["messages"][:-1], tokenize=False, add_generation_prompt=True
-        )
-        full_text = tokenizer.apply_chat_template(row["messages"], tokenize=False)
-        prompt_ids = tokenizer(prompt_text, truncation=True, max_length=1024)["input_ids"]
-        full = tokenizer(full_text, truncation=True, max_length=1024)
-        mask_len = min(len(prompt_ids), len(full["input_ids"]))
-        labels = [-100] * mask_len + full["input_ids"][mask_len:]
-        return {
-            "input_ids": full["input_ids"],
-            "attention_mask": full["attention_mask"],
-            "labels": labels,
-        }
-
-    tokenized_train = train_ds.map(tokenize_with_prompt_mask, remove_columns=train_ds.column_names)
-    tokenized_val = val_ds.map(tokenize_with_prompt_mask, remove_columns=val_ds.column_names)
+    tokenized_train = train_ds.map(
+        lambda row: build_prompt_masked_sample(row["messages"], tokenizer),
+        remove_columns=train_ds.column_names,
+    )
+    tokenized_val = val_ds.map(
+        lambda row: build_prompt_masked_sample(row["messages"], tokenizer),
+        remove_columns=val_ds.column_names,
+    )
 
     args = TrainingArguments(
         output_dir=str(output_dir),
@@ -166,6 +192,7 @@ def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: i
         data_collator=_AssistantOnlyCollator(pad_token_id=tokenizer.pad_token_id),
     )
     trainer.train()
+    # Note: eval_loss measures language-model fit on assistant tokens, not fraud precision/recall/F1.
     eval_metrics = trainer.evaluate()
 
     model.save_pretrained(str(output_dir))
@@ -185,7 +212,7 @@ def main() -> None:
     print(f"Exported {n} SFT training traces to {args.dataset}")
     if not args.export_only:
         metrics = train_qlora(args.model, args.dataset, args.output_dir)
-        print("Validation metrics:", json.dumps(metrics, indent=2))
+        print("Causal-LM validation metrics (evaluate fraud F1/AP separately):", json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":
