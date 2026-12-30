@@ -4,15 +4,37 @@ from payguard.agents.tools import ToolRegistry
 from payguard.config import Settings
 from payguard.data.generator import generate_synthetic_dataset
 from payguard.data.store import TransactionStore
-from payguard.eval.benchmark import run_ablation_benchmark
+from payguard.eval.benchmark import run_ablation_benchmark, run_multiseed_benchmark
+from payguard.eval.metrics import compute_average_precision
 from payguard.graph.entity_graph import EntityGraph
 from payguard.graph.graph_rag import GraphRAGRetriever
 from payguard.schemas import RiskCategory, Verdict
+import numpy as np
 
 
 class _BrokenJSONLLM:
     def complete(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         return LLMResponse(content="not valid json", input_tokens=10, output_tokens=3, estimated_cost_usd=0.01)
+
+
+class _OutOfRangeScoreLLM:
+    def complete(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+        return LLMResponse(
+            content='{"risk_score": 1.8, "category": "account_takeover", "rationale": "bad", "cited_evidence": []}',
+            input_tokens=10,
+            output_tokens=10,
+            estimated_cost_usd=0.01,
+        )
+
+
+class _InvalidCitedEvidenceLLM:
+    def complete(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+        return LLMResponse(
+            content='{"risk_score": 0.5, "category": "invalid_cat", "rationale": "bad", "cited_evidence": "POL-001"}',
+            input_tokens=10,
+            output_tokens=10,
+            estimated_cost_usd=0.01,
+        )
 
 
 class _TimeoutLLM:
@@ -45,14 +67,14 @@ def test_orchestrator_escalates_fraud_and_defends_injection():
     store.close()
 
 
-def test_orchestrator_falls_back_on_broken_llm():
+def test_orchestrator_falls_back_on_invalid_llm_outputs():
     records, policies = generate_synthetic_dataset(n_transactions=40, seed=42)
     store = TransactionStore(":memory:")
     store.load_transactions(records)
     store.load_policies(policies)
     tools = ToolRegistry(store, EntityGraph.from_transactions(records), GraphRAGRetriever(policies))
 
-    for bad_llm in (_BrokenJSONLLM(), _TimeoutLLM()):
+    for bad_llm in (_BrokenJSONLLM(), _OutOfRangeScoreLLM(), _InvalidCitedEvidenceLLM(), _TimeoutLLM()):
         orch = RiskInvestigationOrchestrator(tools, llm=bad_llm)
         decision = orch.investigate(records[0], mode="graph_enhanced_bm25")
         assert decision.evidence is not None
@@ -75,10 +97,23 @@ def test_orchestrator_auto_selects_openai_client_from_settings():
     store.close()
 
 
-def test_ablation_benchmark_chronological_and_leak_free():
+def test_average_precision_handles_tied_scores():
+    y_true = np.array([1, 0, 1, 0])
+    y_scores = np.array([0.8, 0.8, 0.4, 0.4])
+    ap = compute_average_precision(y_true, y_scores)
+    # At score 0.8: P=1/2, R=1/2; at score 0.4: P=2/4, R=1.0 -> AP = 0.5*0.5 + 0.5*0.5 = 0.5
+    assert abs(ap - 0.5) < 1e-6
+
+
+def test_ablation_benchmark_and_multiseed_summary():
     report = run_ablation_benchmark(n_transactions=250, save_report=False)
 
-    assert set(report.keys()) == {"baseline", "bm25_rag", "graph_enhanced_bm25"}
-    assert report["graph_enhanced_bm25"]["pr_auc"] >= report["baseline"]["pr_auc"]
+    assert set(report.keys()) == {"linear_sql_classifier", "baseline", "bm25_rag", "graph_enhanced_bm25"}
+    assert "confusion_matrix" in report["graph_enhanced_bm25"]
+    assert report["graph_enhanced_bm25"]["average_precision"] >= report["baseline"]["average_precision"]
     assert report["graph_enhanced_bm25"]["tool_reliability"] == 1.0
     assert report["graph_enhanced_bm25"]["injection_defense_rate"] == 1.0
+
+    multi = run_multiseed_benchmark(n_transactions=200, seeds=(42, 7))
+    assert multi["seeds"] == [42, 7]
+    assert "mean" in multi["summary"]["graph_enhanced_bm25"]["average_precision"]

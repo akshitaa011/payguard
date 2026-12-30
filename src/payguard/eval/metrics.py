@@ -5,18 +5,27 @@ import numpy as np
 from payguard.schemas import RiskDecision, TransactionRecord, Verdict
 
 
-def compute_pr_auc(y_true: np.ndarray, y_scores: np.ndarray) -> float:
-    if len(y_true) == 0 or y_true.sum() == 0:
+def compute_average_precision(y_true: np.ndarray, y_scores: np.ndarray) -> float:
+    """Compute tie-safe Average Precision: sum((R_n - R_{n-1}) * P_n) over unique thresholds."""
+    positives = int(y_true.sum())
+    if len(y_true) == 0 or positives == 0:
         return 0.0
-    order = np.argsort(-y_scores)
+
+    order = np.argsort(-y_scores, kind="mergesort")
+    sorted_scores = y_scores[order]
     sorted_true = y_true[order]
-    tp = np.cumsum(sorted_true)
-    fp = np.cumsum(1 - sorted_true)
-    precisions = tp / np.maximum(tp + fp, 1)
-    recalls = tp / y_true.sum()
-    recalls = np.concatenate(([0.0], recalls))
-    precisions = np.concatenate(([1.0], precisions))
-    return float(np.trapezoid(precisions, recalls))
+
+    # Group tied scores so precision/recall are evaluated once per distinct threshold.
+    distinct_indices = np.where(np.diff(sorted_scores))[0]
+    threshold_ends = np.r_[distinct_indices, sorted_true.size - 1]
+
+    tps = np.cumsum(sorted_true)[threshold_ends]
+    fps = (1 + threshold_ends) - tps
+
+    precisions = tps / np.maximum(tps + fps, 1)
+    recalls = tps / positives
+    prev_recalls = np.r_[0.0, recalls[:-1]]
+    return float(np.sum((recalls - prev_recalls) * precisions))
 
 
 def evaluate_predictions(
@@ -31,11 +40,12 @@ def evaluate_predictions(
     tp = int(np.sum((y_pred == 1) & (y_true == 1)))
     fp = int(np.sum((y_pred == 1) & (y_true == 0)))
     fn = int(np.sum((y_pred == 0) & (y_true == 1)))
+    tn = int(np.sum((y_pred == 0) & (y_true == 0)))
 
     precision = tp / max(tp + fp, 1)
     recall = tp / max(tp + fn, 1)
     f1 = 2 * precision * recall / max(precision + recall, 1e-9)
-    pr_auc = compute_pr_auc(y_true, y_scores)
+    avg_precision = compute_average_precision(y_true, y_scores)
 
     latencies = np.array([d.latency_ms for d in decisions], dtype=float)
     total_cost = sum(d.estimated_cost_usd for d in decisions)
@@ -71,7 +81,10 @@ def evaluate_predictions(
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1": round(f1, 4),
-        "pr_auc": round(pr_auc, 4),
+        "average_precision": round(avg_precision, 4),
+        "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
+        "false_positives": fp,
+        "false_negatives": fn,
         "p50_latency_ms": round(float(np.percentile(latencies, 50)), 3) if len(latencies) else 0.0,
         "p95_latency_ms": round(float(np.percentile(latencies, 95)), 3) if len(latencies) else 0.0,
         "cost_per_1k_usd": round(cost_per_1k, 4),

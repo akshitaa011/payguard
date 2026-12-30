@@ -20,6 +20,6 @@ python scripts/run_demo.py --n-transactions 400
 
 ## Limitations & Future Work
 
-- **Synthetic Data**: The built-in generator validates pipeline behavior and temporal integrity but does not substitute for real-world benchmarks (e.g., IEEE-CIS Fraud Detection or PaySim).
+- **Synthetic Data**: The built-in generator validates pipeline behavior, temporal integrity, and relative ablations; synthetic metrics do not constitute evidence of real-world fraud detection performance (plug in IEEE-CIS Fraud Detection or PaySim for real-data evaluation).
 - **Retrieval**: Policy retrieval currently uses BM25 + graph-derived query expansion; dense vector embeddings can be added alongside BM25 for semantic policy matching.
 - **Guardrails**: Injection detection uses regex patterns and should be paired with a classifier-based guardrail for production traffic.

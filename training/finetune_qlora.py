@@ -1,6 +1,7 @@
 """QLoRA fine-tuning script for open-source risk-reasoning models (PyTorch + Hugging Face PEFT)."""
 
 import argparse
+from itertools import groupby
 import json
 from pathlib import Path
 
@@ -26,32 +27,35 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with output_path.open("w", encoding="utf-8") as fh:
-        for tx in records:
-            decision = orchestrator.investigate(tx, mode="graph_enhanced_bm25")
-            ev = decision.evidence
-            prompt_payload = {
-                "tx_id": tx.tx_id,
-                "sql_features": ev.sql_features if ev else {},
-                "graph_signals": ev.graph_signals if ev else {},
-                "retrieved_policies": ev.retrieved_policies if ev else [],
-            }
-            # Ground supervision targets in ground-truth labels rather than heuristic scores.
-            target = {
-                "risk_score": 0.92 if tx.is_fraud else 0.08,
-                "category": tx.fraud_pattern.value,
-                "rationale": decision.rationale,
-                "cited_evidence": decision.cited_evidence,
-            }
-            sample = {
-                "messages": [
-                    {"role": "system", "content": DECISION_SYSTEM_PROMPT},
-                    {"role": "user", "content": json.dumps(prompt_payload)},
-                    {"role": "assistant", "content": json.dumps(target)},
-                ]
-            }
-            fh.write(json.dumps(sample) + "\n")
-            graph.add_transaction(tx, reveal_label=True)
-            count += 1
+        for _, batch in groupby(records, key=lambda r: r.timestamp_epoch):
+            tx_batch = list(batch)
+            for tx in tx_batch:
+                decision = orchestrator.investigate(tx, mode="graph_enhanced_bm25")
+                ev = decision.evidence
+                prompt_payload = {
+                    "tx_id": tx.tx_id,
+                    "sql_features": ev.sql_features if ev else {},
+                    "graph_signals": ev.graph_signals if ev else {},
+                    "retrieved_policies": ev.retrieved_policies if ev else [],
+                }
+                # Ground supervision targets in ground-truth labels rather than heuristic scores.
+                target = {
+                    "risk_score": 0.92 if tx.is_fraud else 0.08,
+                    "category": tx.fraud_pattern.value,
+                    "rationale": decision.rationale,
+                    "cited_evidence": decision.cited_evidence,
+                }
+                sample = {
+                    "messages": [
+                        {"role": "system", "content": DECISION_SYSTEM_PROMPT},
+                        {"role": "user", "content": json.dumps(prompt_payload)},
+                        {"role": "assistant", "content": json.dumps(target)},
+                    ]
+                }
+                fh.write(json.dumps(sample) + "\n")
+                count += 1
+            for tx in tx_batch:
+                graph.add_transaction(tx, reveal_label=True)
     store.close()
     return count
 

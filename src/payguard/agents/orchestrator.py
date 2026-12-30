@@ -1,7 +1,10 @@
 import json
+import math
 import time
 import urllib.error
 from typing import Literal
+
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from payguard.agents.llm_client import (
     LLMClient,
@@ -27,6 +30,20 @@ DECISION_SYSTEM_PROMPT = (
     "entity-graph signals, and retrieved policies. Return strict JSON with keys: "
     "risk_score (float 0..1), category, rationale, cited_evidence (list of doc_ids)."
 )
+
+
+class _LLMDecisionPayload(BaseModel):
+    risk_score: float
+    category: RiskCategory
+    rationale: str = ""
+    cited_evidence: list[str] = Field(default_factory=list)
+
+    @field_validator("risk_score")
+    @classmethod
+    def _validate_finite_unit_interval(cls, value: float) -> float:
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            raise ValueError("risk_score must be finite and within [0.0, 1.0]")
+        return float(value)
 
 
 class RiskInvestigationOrchestrator:
@@ -117,18 +134,12 @@ class RiskInvestigationOrchestrator:
         }
 
         payload_json = json.dumps(payload)
-        parsed, cost_usd, fallback_used = self._call_reasoner_with_fallback(payload_json)
+        validated, cost_usd, fallback_used = self._call_reasoner_with_fallback(payload_json)
         evidence.llm_fallback_used = fallback_used
 
-        risk_score = max(0.0, min(1.0, float(parsed.get("risk_score", 0.5))))
+        risk_score = validated.risk_score
         verdict = self._score_to_verdict(risk_score)
-
-        raw_cat = parsed.get("category", triage_res.suspected_category.value)
-        try:
-            category = RiskCategory(raw_cat)
-        except ValueError:
-            category = triage_res.suspected_category
-
+        category = validated.category
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         return RiskDecision(
@@ -136,34 +147,35 @@ class RiskInvestigationOrchestrator:
             risk_score=risk_score,
             verdict=verdict,
             category=category,
-            rationale=str(parsed.get("rationale", "")),
-            cited_evidence=list(parsed.get("cited_evidence", [])),
+            rationale=validated.rationale,
+            cited_evidence=validated.cited_evidence,
             latency_ms=elapsed_ms,
             estimated_cost_usd=cost_usd,
             evidence=evidence,
         )
 
-    def _call_reasoner_with_fallback(self, payload_json: str) -> tuple[dict, float, bool]:
+    def _call_reasoner_with_fallback(self, payload_json: str) -> tuple[_LLMDecisionPayload, float, bool]:
         try:
             llm_resp = self.llm.complete(DECISION_SYSTEM_PROMPT, payload_json)
-            parsed = json.loads(llm_resp.content)
-            if not isinstance(parsed, dict) or "risk_score" not in parsed:
-                raise ValueError("LLM response missing required 'risk_score' field")
-            float(parsed["risk_score"])
-            return parsed, llm_resp.estimated_cost_usd, False
+            raw = json.loads(llm_resp.content)
+            validated = _LLMDecisionPayload.model_validate(raw)
+            return validated, llm_resp.estimated_cost_usd, False
         except (
             urllib.error.URLError,
             TimeoutError,
             OSError,
             json.JSONDecodeError,
+            ValidationError,
             KeyError,
             TypeError,
             ValueError,
         ) as exc:
             fb_resp = self._fallback_reasoner.complete(DECISION_SYSTEM_PROMPT, payload_json)
-            fb_parsed = json.loads(fb_resp.content)
-            fb_parsed["rationale"] = f"Fallback baseline used ({type(exc).__name__}): {fb_parsed.get('rationale', '')}"
-            return fb_parsed, 0.0, True
+            fb_validated = _LLMDecisionPayload.model_validate_json(fb_resp.content)
+            fb_validated.rationale = (
+                f"Fallback baseline used ({type(exc).__name__}): {fb_validated.rationale}"
+            )
+            return fb_validated, 0.0, True
 
     def _score_to_verdict(self, score: float) -> Verdict:
         if score >= self.settings.high_risk_threshold:

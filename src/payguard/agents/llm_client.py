@@ -62,11 +62,18 @@ class OpenAICompatibleClient:
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
 
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("LLM API response missing non-empty 'choices' list")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise ValueError("LLM API response missing string 'choices[0].message.content'")
+
         usage = body.get("usage", {})
         in_tok = int(usage.get("prompt_tokens", len(user_prompt) // 4))
         out_tok = int(usage.get("completion_tokens", 120))
         cost = (in_tok / 1000.0) * self.cost_per_1k_input + (out_tok / 1000.0) * self.cost_per_1k_output
-        content = body["choices"][0]["message"]["content"]
         return LLMResponse(
             content=content,
             input_tokens=in_tok,
