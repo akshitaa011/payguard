@@ -170,14 +170,23 @@ def run_multiseed_benchmark(
     summary: dict[str, dict[str, Any]] = {}
     for model in model_names:
         summary[model] = {}
-        for metric in ("precision", "recall", "f1", "average_precision"):
+        for metric in ("precision", "recall", "f1", "false_positive_rate", "average_precision"):
             vals = np.array([per_seed[str(s)][model][metric] for s in seeds], dtype=float)
             summary[model][metric] = {
                 "mean": round(float(vals.mean()), 4),
                 "std": round(float(vals.std()), 4),
             }
 
-    payload = {"seeds": list(seeds), "summary": summary, "per_seed": per_seed}
+    payload = {
+        "split_protocol": (
+            "Transactions sorted chronologically by timestamp_epoch; first 50% forms history_slice "
+            "(used to initialize SQL/graph state and train linear_sql_classifier), remaining 50% forms "
+            "eval_slice processed in same-timestamp batches with unlabeled incremental graph updates."
+        ),
+        "seeds": list(seeds),
+        "summary": summary,
+        "per_seed": per_seed,
+    }
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

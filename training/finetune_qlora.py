@@ -4,6 +4,7 @@ import argparse
 from itertools import groupby
 import json
 from pathlib import Path
+from typing import Any
 
 from payguard.agents.orchestrator import DECISION_SYSTEM_PROMPT, RiskInvestigationOrchestrator
 from payguard.agents.tools import ToolRegistry
@@ -38,7 +39,7 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
                     "graph_signals": ev.graph_signals if ev else {},
                     "retrieved_policies": ev.retrieved_policies if ev else [],
                 }
-                # Ground supervision targets in ground-truth labels rather than heuristic scores.
+                # 0.92 and 0.08 are synthetic label mappings for SFT formatting, not calibrated probabilities.
                 target = {
                     "risk_score": 0.92 if tx.is_fraud else 0.08,
                     "category": tx.fraud_pattern.value,
@@ -60,7 +61,30 @@ def export_sft_dataset(output_path: Path, n_transactions: int = 300) -> int:
     return count
 
 
-def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: int = 2) -> None:
+class _AssistantOnlyCollator:
+    """Pads variable-length sequences and preserves -100 prompt-masking in labels."""
+
+    def __init__(self, pad_token_id: int) -> None:
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        max_len = max(len(f["input_ids"]) for f in features)
+        input_ids, attention_mask, labels = [], [], []
+        for f in features:
+            pad_len = max_len - len(f["input_ids"])
+            input_ids.append(f["input_ids"] + [self.pad_token_id] * pad_len)
+            attention_mask.append(f["attention_mask"] + [0] * pad_len)
+            labels.append(f["labels"] + [-100] * pad_len)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+
+def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: int = 2) -> dict[str, float]:
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -68,7 +92,6 @@ def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: i
         AutoModelForCausalLM,
         AutoTokenizer,
         BitsAndBytesConfig,
-        DataCollatorForLanguageModeling,
         Trainer,
         TrainingArguments,
     )
@@ -101,12 +124,28 @@ def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: i
     model = get_peft_model(model, lora_cfg)
 
     ds = load_dataset("json", data_files=str(dataset_path), split="train")
+    split_idx = max(1, int(len(ds) * 0.85))
+    train_ds = ds.select(range(split_idx))
+    val_ds = ds.select(range(split_idx, len(ds))) if split_idx < len(ds) else ds.select(range(1))
 
-    def tokenize_row(row: dict) -> dict:
-        text = tokenizer.apply_chat_template(row["messages"], tokenize=False)
-        return tokenizer(text, truncation=True, max_length=1024)
+    def tokenize_with_prompt_mask(row: dict[str, Any]) -> dict[str, Any]:
+        prompt_text = tokenizer.apply_chat_template(
+            row["messages"][:-1], tokenize=False, add_generation_prompt=True
+        )
+        full_text = tokenizer.apply_chat_template(row["messages"], tokenize=False)
+        prompt_ids = tokenizer(prompt_text, truncation=True, max_length=1024)["input_ids"]
+        full = tokenizer(full_text, truncation=True, max_length=1024)
+        mask_len = min(len(prompt_ids), len(full["input_ids"]))
+        labels = [-100] * mask_len + full["input_ids"][mask_len:]
+        return {
+            "input_ids": full["input_ids"],
+            "attention_mask": full["attention_mask"],
+            "labels": labels,
+        }
 
-    tokenized = ds.map(tokenize_row, remove_columns=ds.column_names)
+    tokenized_train = train_ds.map(tokenize_with_prompt_mask, remove_columns=train_ds.column_names)
+    tokenized_val = val_ds.map(tokenize_with_prompt_mask, remove_columns=val_ds.column_names)
+
     args = TrainingArguments(
         output_dir=str(output_dir),
         num_train_epochs=epochs,
@@ -115,17 +154,23 @@ def train_qlora(model_name: str, dataset_path: Path, output_dir: Path, epochs: i
         learning_rate=2e-4,
         bf16=torch.cuda.is_available(),
         logging_steps=10,
+        eval_strategy="epoch",
         save_strategy="epoch",
         report_to="none",
     )
     trainer = Trainer(
         model=model,
         args=args,
-        train_dataset=tokenized,
-        data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
+        train_dataset=tokenized_train,
+        eval_dataset=tokenized_val,
+        data_collator=_AssistantOnlyCollator(pad_token_id=tokenizer.pad_token_id),
     )
     trainer.train()
+    eval_metrics = trainer.evaluate()
+
     model.save_pretrained(str(output_dir))
+    tokenizer.save_pretrained(str(output_dir))
+    return {k: float(v) for k, v in eval_metrics.items() if isinstance(v, (int, float))}
 
 
 def main() -> None:
@@ -139,7 +184,8 @@ def main() -> None:
     n = export_sft_dataset(args.dataset)
     print(f"Exported {n} SFT training traces to {args.dataset}")
     if not args.export_only:
-        train_qlora(args.model, args.dataset, args.output_dir)
+        metrics = train_qlora(args.model, args.dataset, args.output_dir)
+        print("Validation metrics:", json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":

@@ -116,4 +116,6 @@ def test_ablation_benchmark_and_multiseed_summary():
 
     multi = run_multiseed_benchmark(n_transactions=200, seeds=(42, 7))
     assert multi["seeds"] == [42, 7]
+    assert "split_protocol" in multi
     assert "mean" in multi["summary"]["graph_enhanced_bm25"]["average_precision"]
+    assert "mean" in multi["summary"]["graph_enhanced_bm25"]["false_positive_rate"]

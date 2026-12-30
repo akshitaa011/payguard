@@ -45,6 +45,7 @@ def evaluate_predictions(
     precision = tp / max(tp + fp, 1)
     recall = tp / max(tp + fn, 1)
     f1 = 2 * precision * recall / max(precision + recall, 1e-9)
+    fpr = fp / max(fp + tn, 1)
     avg_precision = compute_average_precision(y_true, y_scores)
 
     latencies = np.array([d.latency_ms for d in decisions], dtype=float)
@@ -81,6 +82,7 @@ def evaluate_predictions(
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1": round(f1, 4),
+        "false_positive_rate": round(fpr, 4),
         "average_precision": round(avg_precision, 4),
         "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
         "false_positives": fp,
